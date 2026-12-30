@@ -1,8 +1,7 @@
 """
-REXO MEDIA V2
-Minimal desktop media downloader/converter for direct media-file URLs.
-Only use with content you own or are authorized to download.
-This app does not extract from YouTube pages, bypass DRM, or access protected streams.
+REXO MEDIA V3
+Desktop media downloader/converter for direct media URLs and supported YouTube URLs.
+Only use with content you own or are authorized to download. No DRM or protected-stream bypass.
 """
 from __future__ import annotations
 
@@ -23,7 +22,7 @@ from tkinter import filedialog, messagebox
 
 
 APP_NAME = "REXO MEDIA"
-APP_VERSION = "2.0.0"
+APP_VERSION = "3.0.0"
 VIDEO_FORMATS = ["MP4", "WEBM"]
 AUDIO_FORMATS = ["MP3", "M4A"]
 VIDEO_QUALITIES = ["Source", "1080p", "720p", "480p", "360p"]
@@ -85,7 +84,7 @@ class RexoMedia(ctk.CTk):
         ).grid(row=0, column=0, sticky="w")
 
         ctk.CTkLabel(
-            header, text="MEDIA CONVERTER  ·  V2",
+            header, text="MEDIA DOWNLOADER  ·  V3",
             text_color="#64748B", font=("Segoe UI", 10, "bold")
         ).grid(row=0, column=1, sticky="e")
 
@@ -111,7 +110,7 @@ class RexoMedia(ctk.CTk):
             url_row, height=46, corner_radius=10,
             border_color="#D1D5DB", fg_color="#FFFFFF",
             text_color="#111827",
-            placeholder_text="Paste a direct .mp4, .webm, .mp3 or .m4a URL"
+            placeholder_text="Paste a YouTube URL or direct media-file URL"
         )
         self.url_entry.grid(row=0, column=0, sticky="ew")
         self.url_entry.bind("<Control-v>", lambda _e: None)
@@ -205,11 +204,11 @@ class RexoMedia(ctk.CTk):
         footer.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             footer,
-            text="Direct media URLs only · No DRM or protected-stream bypass",
+            text="YouTube + direct media URLs · Authorized content only",
             text_color="#94A3B8", font=("Segoe UI", 10)
         ).grid(row=0, column=0, sticky="w")
         ctk.CTkLabel(
-            footer, text="REXO MEDIA  /  2.0.0",
+            footer, text="REXO MEDIA  /  3.0.0",
             text_color="#94A3B8", font=("Segoe UI", 10)
         ).grid(row=0, column=1, sticky="e")
 
@@ -257,16 +256,22 @@ class RexoMedia(ctk.CTk):
         if not ffmpeg:
             messagebox.showerror(
                 "FFmpeg not found",
-                "Install FFmpeg and add it to PATH, or place ffmpeg.exe "
-                "in the project's ffmpeg folder before building."
+                "The bundled FFmpeg file is missing. Rebuild the app using the V3 GitHub workflow."
             )
+            return
+        fmt = self.format_var.get().lower()
+        quality = self.quality_var.get()
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        is_youtube = host in {"youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com"} or host.endswith(".youtube.com")
+        if not is_youtube and not parsed.path:
+            messagebox.showerror("Invalid URL", "Enter a direct media URL or a supported YouTube URL.")
             return
         Path(self.output_folder).mkdir(parents=True, exist_ok=True)
         self.cancel_event.clear()
         self._set_busy(True)
         self.progress.set(0)
         threading.Thread(
-            target=self._worker, args=(url, ffmpeg), daemon=True
+            target=self._worker, args=(url, ffmpeg, fmt, quality, is_youtube), daemon=True
         ).start()
 
     def _cancel(self):
@@ -278,63 +283,105 @@ class RexoMedia(ctk.CTk):
             except OSError:
                 pass
 
-    def _worker(self, url, ffmpeg):
+    def _worker(self, url, ffmpeg, fmt, quality, is_youtube):
         temp_path = None
         output_path = None
+        temp_dir = None
         try:
-            self._set_status("Downloading source media…")
-            suffix = Path(unquote(urlparse(url).path)).suffix
-            if not re.fullmatch(r"\.[A-Za-z0-9]{1,8}", suffix or ""):
-                suffix = ".media"
+            if is_youtube:
+                self._set_status("Preparing YouTube download…")
+                from yt_dlp import YoutubeDL
 
-            fd, temp_path = tempfile.mkstemp(prefix="rexomedia_", suffix=suffix)
-            os.close(fd)
-            self.current_temp = temp_path
-
-            with requests.get(
-                url, stream=True, timeout=(20, 90),
-                headers={"User-Agent": "RexoMedia/2.0"}
-            ) as response:
-                response.raise_for_status()
-                content_type = response.headers.get("Content-Type", "").lower()
-                allowed = (
-                    content_type.startswith("video/")
-                    or content_type.startswith("audio/")
-                    or "application/octet-stream" in content_type
-                )
-                if not allowed:
-                    raise ValueError(
-                        "The URL did not return a direct audio/video file. "
-                        "Use a direct media-file URL, not a webpage link."
-                    )
-
-                total = int(response.headers.get("Content-Length", "0") or 0)
-                if total > MAX_DOWNLOAD_BYTES:
-                    raise ValueError("File exceeds the 8 GiB download limit.")
-
-                downloaded = 0
-                with open(temp_path, "wb") as out:
-                    for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
-                        if self.cancel_event.is_set():
-                            raise InterruptedError("Operation cancelled.")
-                        if not chunk:
-                            continue
-                        downloaded += len(chunk)
-                        if downloaded > MAX_DOWNLOAD_BYTES:
-                            raise ValueError("Download exceeded the 8 GiB limit.")
-                        out.write(chunk)
+                temp_dir = tempfile.mkdtemp(prefix="rexomedia_yt_")
+                def progress_hook(data):
+                    if self.cancel_event.is_set():
+                        raise InterruptedError("Operation cancelled.")
+                    state = data.get("status")
+                    if state == "downloading":
+                        total = data.get("total_bytes") or data.get("total_bytes_estimate")
+                        done = data.get("downloaded_bytes", 0)
                         if total:
-                            self._set_progress(0.65 * downloaded / total)
+                            self._set_progress(0.65 * done / total)
+                        self._set_status("Downloading YouTube media…")
+                    elif state == "finished":
+                        self._set_progress(0.65)
+                        self._set_status("Download complete · Preparing export…")
+
+                if fmt in AUDIO_FORMATS:
+                    format_selector = "bestaudio/best"
+                else:
+                    if quality == "Source":
+                        format_selector = "bestvideo*+bestaudio/best"
+                    else:
+                        height = int(quality.replace("p", ""))
+                        format_selector = f"bestvideo*[height<={height}]+bestaudio/best[height<={height}]/best"
+
+                options = {
+                    "format": format_selector,
+                    "outtmpl": str(Path(temp_dir) / "source.%(ext)s"),
+                    "noplaylist": True,
+                    "quiet": True,
+                    "no_warnings": True,
+                    "ffmpeg_location": ffmpeg,
+                    "progress_hooks": [progress_hook],
+                    "merge_output_format": "mkv",
+                    "max_filesize": MAX_DOWNLOAD_BYTES,
+                }
+                if self.cancel_event.is_set():
+                    raise InterruptedError("Operation cancelled.")
+                with YoutubeDL(options) as ydl:
+                    ydl.download([url])
+                candidates = [p for p in Path(temp_dir).glob("source.*") if p.is_file() and not p.name.endswith(".part")]
+                if not candidates:
+                    raise RuntimeError("YouTube download finished but no media file was found.")
+                temp_path = str(max(candidates, key=lambda p: p.stat().st_size))
+                self.current_temp = temp_path
+            else:
+                self._set_status("Downloading direct media file…")
+                suffix = Path(unquote(urlparse(url).path)).suffix
+                if not re.fullmatch(r"\.[A-Za-z0-9]{1,8}", suffix or ""):
+                    suffix = ".media"
+                fd, temp_path = tempfile.mkstemp(prefix="rexomedia_", suffix=suffix)
+                os.close(fd)
+                self.current_temp = temp_path
+                with requests.get(
+                    url, stream=True, timeout=(20, 90),
+                    headers={"User-Agent": "RexoMedia/3.0"}
+                ) as response:
+                    response.raise_for_status()
+                    content_type = response.headers.get("Content-Type", "").lower()
+                    allowed = (
+                        content_type.startswith("video/")
+                        or content_type.startswith("audio/")
+                        or "application/octet-stream" in content_type
+                    )
+                    if not allowed:
+                        raise ValueError(
+                            "This looks like a webpage, not a direct media file. "
+                            "For YouTube, paste a normal YouTube video URL."
+                        )
+                    total = int(response.headers.get("Content-Length", "0") or 0)
+                    if total > MAX_DOWNLOAD_BYTES:
+                        raise ValueError("File exceeds the 8 GiB download limit.")
+                    downloaded = 0
+                    with open(temp_path, "wb") as out:
+                        for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
+                            if self.cancel_event.is_set():
+                                raise InterruptedError("Operation cancelled.")
+                            if not chunk:
+                                continue
+                            downloaded += len(chunk)
+                            if downloaded > MAX_DOWNLOAD_BYTES:
+                                raise ValueError("Download exceeded the 8 GiB limit.")
+                            out.write(chunk)
+                            if total:
+                                self._set_progress(0.65 * downloaded / total)
 
             if self.cancel_event.is_set():
                 raise InterruptedError("Operation cancelled.")
 
-            fmt = self.format_var.get().lower()
-            quality = self.quality_var.get()
             stamp = time.strftime("%Y%m%d_%H%M%S")
-            output_path = str(
-                Path(self.output_folder) / f"RexoMedia_{stamp}.{fmt}"
-            )
+            output_path = str(Path(self.output_folder) / f"RexoMedia_{stamp}.{fmt}")
             self._set_status("Converting media with FFmpeg…")
             self._set_progress(0.70)
 
@@ -355,7 +402,7 @@ class RexoMedia(ctk.CTk):
                 ]
                 if quality != "Source":
                     height = int(quality.replace("p", ""))
-                    command += ["-vf", f"scale=-2:min({height}\\,ih)"]
+                    command += ["-vf", f"scale=-2:min({height}\,ih)"]
                 if fmt == "mp4":
                     command += [
                         "-c:v", "libx264", "-preset", "medium", "-crf", "23",
@@ -391,10 +438,14 @@ class RexoMedia(ctk.CTk):
             if output_path and Path(output_path).exists():
                 Path(output_path).unlink(missing_ok=True)
             msg = str(exc)
+            if "Sign in to confirm" in msg or "age-restricted" in msg.lower():
+                msg = "This video requires sign-in or age verification and cannot be processed by this app."
             self.after(0, lambda m=msg: self._complete_error(m))
         finally:
             if temp_path and Path(temp_path).exists():
                 Path(temp_path).unlink(missing_ok=True)
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
             self.current_temp = None
             self.process = None
 
